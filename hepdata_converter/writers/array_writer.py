@@ -1,5 +1,5 @@
 import logging
-from math import sqrt
+from math import isfinite, sqrt
 import os
 from hepdata_converter.common import Option
 from hepdata_converter.writers import Writer
@@ -112,8 +112,34 @@ class ObjectFactory(object):
         for variable_index in range(len(dependent_variables)):
             self.map[variable_index] = list(independent_variables)
 
+    @staticmethod
+    def _is_continuous_bin(value):
+        return (isinstance(value.get('low'), (int, float)) and
+                isinstance(value.get('high'), (int, float)))
+
+    @classmethod
+    def _has_no_finite_bins(cls, independent_variables):
+        # A finite empty bin still anchors an axis. An axis made entirely of
+        # unbounded intervals has no finite ROOT/YODA geometry.
+        for variable in independent_variables:
+            values = variable.get('values') or []
+            if not values:
+                continue
+            if (all(cls._is_continuous_bin(value) for value in values) and
+                    not any(isfinite(value['low']) and isfinite(value['high'])
+                            for value in values)):
+                return True
+        return False
+
     def get_next_object(self):
         for dependent_variable_index in range(len(self.dependent_variables)):
+            if self._has_no_finite_bins(self.map[dependent_variable_index]):
+                log.warning('Skipping dependent variable %s with no finite bins on an axis',
+                            dependent_variable_index + 1)
+                # Keep the column's slot so YODA identifiers and qualifiers do not shift.
+                yield None
+                continue
+
             auxiliary_object_created = False
             for class_wrapper in self.class_list:
                 # if auxiliary object was already created for this variable, don't create more

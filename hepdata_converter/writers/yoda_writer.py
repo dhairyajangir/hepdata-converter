@@ -67,6 +67,9 @@ class EstimateYodaClass(ObjectWrapper):
         # Check whether axis type is continuous (float) or discrete (int, string).
         # Keep track of bin edges and, for continuous axes, of visible bin range.
         isCAxis = [ ]; isIntAxis = [ ]; edges = [ ]; visRange = { }
+        # xval/yval omit non-numeric dependent cells; fallbacks must use the same source rows.
+        source_indices = [index for index, keep in enumerate(
+            self.is_number_var(self.dependent_variable)) if keep]
         for dim_i in range(self.dim):
             # Check all independent values for given "d" irrespective of "y" in the identifier
             vals = self.independent_variable_map[dim_i]['values']
@@ -76,20 +79,16 @@ class EstimateYodaClass(ObjectWrapper):
             allInt = all('value' in vals[i] and ( isinstance(vals[i]['value'], int) or \
                         (isinstance(vals[i]['value'], float) and vals[i]['value'].is_integer())) for i in range(len(vals)))
             isIntAxis.append( allInt )
-            # construct edges only from relevant subset for given "y"
+            # Geometry is independent of missing dependent cells. Keep finite
+            # supplied bins so underflow/overflow measurements still have an axis.
             thisaxis = [ ]
-            for i in range(len(self.yval)):
-                if isCAxis[-1]:
-                    try:
-                        v = float(self.xval[dim_i][i])
-                    except ValueError:
-                        v = 0.5*(float(vals[i]['high']) + float(vals[i]['low']))
-                    m = float(self.xerr_minus[dim_i][i])
-                    p = float(self.xerr_plus[dim_i][i])
-                    if not math.isfinite(v):
+            if isCAxis[-1]:
+                for val in vals:
+                    lo = float(val['low'])
+                    hi = float(val['high'])
+                    if not math.isfinite(lo) or not math.isfinite(hi):
                         continue
-                    lo = v - m
-                    hi = v + p
+                    v = 0.5*(hi + lo)
                     if dim_i in visRange:
                         visRange[dim_i].append(v)
                     else:
@@ -98,18 +97,22 @@ class EstimateYodaClass(ObjectWrapper):
                         thisaxis.append(lo)
                     if not any([ math.isclose(hi, edge) for edge in thisaxis ]):
                         thisaxis.append(hi)
-                elif isIntAxis[-1]:
-                    edge = int(self.xval[dim_i][i])
-                    if edge not in thisaxis:
-                        thisaxis.append(edge)
-                else:
-                    v = self.xval[dim_i][i]
-                    m = self.xerr_minus[dim_i][i]
-                    p = self.xerr_plus[dim_i][i]
-                    edge = '{0} - {1}'.format(v-m, v+p) if m and p else str(v).replace('\n', ' ')
-                    if edge not in thisaxis:
-                        thisaxis.append(edge)
+            else:
+                for i in range(len(self.yval)):
+                    if isIntAxis[-1]:
+                        edge = int(self.xval[dim_i][i])
+                        if edge not in thisaxis:
+                            thisaxis.append(edge)
+                    else:
+                        v = self.xval[dim_i][i]
+                        m = self.xerr_minus[dim_i][i]
+                        p = self.xerr_plus[dim_i][i]
+                        edge = '{0} - {1}'.format(v-m, v+p) if m and p else str(v).replace('\n', ' ')
+                        if edge not in thisaxis:
+                            thisaxis.append(edge)
             edges.append(sorted(thisaxis) if isCAxis[-1] else thisaxis)
+        if any(isCAxis[dim_i] and len(edges[dim_i]) < 2 for dim_i in range(self.dim)):
+            return None
         # make BinnedEstimate
         rtn = self.get_estimate_cls()(*edges)
         # mask potential gaps in binning
@@ -142,12 +145,12 @@ class EstimateYodaClass(ObjectWrapper):
                     try:
                         v = float(v)
                     except ValueError:
-                        lo = float(self.independent_variable_map[dim_i]['values'][i]['low'])
-                        hi = float(self.independent_variable_map[dim_i]['values'][i]['high'])
+                        lo = float(self.independent_variable_map[dim_i]['values'][source_indices[i]]['low'])
+                        hi = float(self.independent_variable_map[dim_i]['values'][source_indices[i]]['high'])
                         v = 0.5*(hi + lo)
                     if not math.isfinite(v):
-                        lo = float(self.independent_variable_map[dim_i]['values'][i]['low'])
-                        hi = float(self.independent_variable_map[dim_i]['values'][i]['high'])
+                        lo = float(self.independent_variable_map[dim_i]['values'][source_indices[i]]['low'])
+                        hi = float(self.independent_variable_map[dim_i]['values'][source_indices[i]]['high'])
                         v = hi - 0.5 if math.isinf(lo) else lo + 0.5
                     edges.append(v)
                 elif isIntAxis[dim_i]:
@@ -282,4 +285,9 @@ class YODAH5(YODA):
     def __init__(self, *args, **kwargs):
         super(YODAH5, self).__init__(*args, **kwargs)
         self.extension = 'yoda.h5'
-        self.write_func = yoda.core.writeH5
+        self.write_func = self._write_h5
+
+    def _write_h5(self, estimates, data_out):
+        if not estimates:
+            raise ValueError('No representable YODA objects to write to HDF5')
+        return yoda.core.writeH5(estimates, data_out)
